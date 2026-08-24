@@ -1,4 +1,4 @@
-# PyAutojigger
+# autojigger
 
 [![Build](https://github.com/LavLabInfrastructure/python-template/actions/workflows/build.yml/badge.svg)](https://github.com/LavLabInfrastructure/python-template/actions/workflows/build.yml)
 [![Tests](https://github.com/LavLabInfrastructure/python-template/actions/workflows/pytest.yml/badge.svg)](https://github.com/LavLabInfrastructure/python-template/actions/workflows/pytest.yml)
@@ -157,4 +157,4 @@ autojigger/
 
 ## License
 
-`PyAutojigger` is distributed under the terms of the [MIT](https://spdx.org/licenses/MIT.html) license.
+`autojigger` is distributed under the terms of the [MIT](https://spdx.org/licenses/MIT.html) license.
