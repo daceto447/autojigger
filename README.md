@@ -69,7 +69,7 @@ Enter custom profiles into `src/autojigger/profiles.json`, following the format 
 
 `organ` sets the organ type, needed for some settings.
 
-`x/y/z_wall` sizes the margins of the jig bordering the cuts.
+`x/y/z_wall` sizes the margins of the jig bordering the mold and cuts.
 
 `pre/post_knife_space` add further margins on the y-axis.
 

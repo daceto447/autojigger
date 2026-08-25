@@ -138,7 +138,27 @@ def get_origin_translation(bounds: tuple) -> tuple:
     return translation
 
 
-def get_organ_bounds(nifti_path: str, label: int = 1) -> tuple:
+def get_dims_in_voxels(nifti: nib.nifti1.Nifti1Image, label: int):
+    """Finds length, width, and height in voxels of the bounding box of the organ.
+
+    Helper function for get_organ_bounds; also used to find the number of MRI slices.
+
+    Args:
+        nifti: nibabel image object of the NIfTI.
+        label: Surface index of organ to get size of.
+
+    Returns:
+        Tuple of (length, width, height) in voxels of the bounding box of the organ.
+    """
+    nifti_data = nifti.get_fdata()
+    organ_coords = np.argwhere(nifti_data == label)
+    min_vals = organ_coords.min(axis=0)
+    max_vals = organ_coords.max(axis=0)
+    dims = (max_vals - min_vals) + 1 # add one: inclusive from min index to max index
+    return dims
+
+
+def get_organ_bounds(nifti: nib.nifti1.Nifti1Image, label: int = 1) -> tuple:
     """Finds length, width, and height in mm of bounding box from the NIfTI.
 
     Args:
@@ -146,14 +166,9 @@ def get_organ_bounds(nifti_path: str, label: int = 1) -> tuple:
         label: Surface index of organ to get size of.
 
     Returns:
-        Tuple of (length, width, height) of the bounding box of the organ.
+        Tuple of (length, width, height) in mm of the bounding box of the organ.
     """
-    nifti = nib.load(nifti_path)
-    nifti_data = nifti.get_fdata()
-    organ_coords = np.argwhere(nifti_data == label)
-    min_vals = organ_coords.min(axis=0)
-    max_vals = organ_coords.max(axis=0)
-    dims_voxel = (max_vals - min_vals) + 1 # dimensions of organ in voxels
+    dims_voxel = get_dims_in_voxels(nifti, label)
     # convert to mm
     nifti_pixdim = nifti.header["pixdim"]
     nifti_bounds = [
@@ -202,7 +217,8 @@ def prep_mold(nifti_path: str, profile: dict) -> vtk.vtkPolyData:
     smoother = new_smoother(surf.GetOutputPort(), profile["mold_smoothing"])
     decimate = new_decimator(smoother.GetOutputPort(), profile["mold_decimation"])
     mold_bounds = decimate.GetOutput().GetBounds()
-    organ_bounds = get_organ_bounds(nifti_path)
+    nifti = nib.load(nifti_path)
+    organ_bounds = get_organ_bounds(nifti)
     restoring_scale = get_restoring_scale(mold_bounds, organ_bounds)
     final_scale = tuple(profile["scale"] * np.array(restoring_scale))
     scaler = new_scaler(decimate.GetOutputPort(), final_scale)
@@ -358,12 +374,12 @@ def assemble_jig(comp_mold: pv.PolyData, jig_bounds: tuple) -> pv.PolyData:
 
 @log_time_taken
 def slice_jig(
-    jig: pv.PolyData, slice_thickness: float, slicer_bounds: tuple, z_wall: float
+    jig: pv.PolyData, slice_thickness: float, slicer_bounds: tuple, num_slices: int
 ) -> pv.PolyData:
     """Slices through a jig mesh to create knife holes.
 
-    Slices start at the z coordinate of the first MRI slice, and stop at the
-    configured z_wall. 
+    Slices start at the z coordinate of the first MRI slice,
+    and continue for the number of actual MRI slices.
 
     The knife width and the space before the next slice should sum up to the MRI slice thickness,
     so slicer cuts out knife width and translates up (slice_thickness).
@@ -373,18 +389,17 @@ def slice_jig(
         jig: Mesh of jig to slice.
         slice_thickness: z-height of MRI slices. 
         slicer_bounds: Bounding box (xmin, xmax, ymin, ..., zmax) of the slicer.
-        z_wall: Margin at the top of jig to stop cutting.
+        num_slices: Number of MRI slices.
     """
     slicer = pv.Cube(bounds=slicer_bounds)
-    z_max = jig.bounds[5] - z_wall
-    while slicer.bounds[5] < z_max:
+    for _i in range(num_slices + 1):
         jig = jig.manifold.difference(slicer)
         slicer.translate([0, 0, slice_thickness], inplace=True)
     return jig
 
 
 def check_stl_path(stl_path: str) -> str:
-    """Given STL filepaths, verifies they can be written to and the name ends in .stl.
+    """Given STL filepaths, verifies they are writeable and end in .stl.
 
     Args:
         stl_path: STL filepath to check.
@@ -461,6 +476,7 @@ def parse_args() -> argparse.Namespace:
 
 def main(args):
     nifti_path = args.nifti_path
+    nifti = nib.load(nifti_path)
     mold_path = check_stl_path(args.mold_path) if args.mold_path else None
     jig_path = check_stl_path(args.jig_path)
 
@@ -483,7 +499,9 @@ def main(args):
         profile["jig_smoothing"],
     )
     jig = assemble_jig(comp_mold, jig_bounds)
-    sliced_jig = slice_jig(jig, slice_thickness, slicer_bounds, profile["z_wall"])
+    # number of voxels on Z axis in the organ is the number of slices
+    num_slices = get_dims_in_voxels(nifti, profile["surface_label"])[2]
+    sliced_jig = slice_jig(jig, slice_thickness, slicer_bounds, num_slices)
     sliced_jig.save(jig_path)
 
 
