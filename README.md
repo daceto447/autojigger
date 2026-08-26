@@ -75,6 +75,8 @@ Enter custom profiles into `src/autojigger/profiles.json`, following the format 
 
 `knife_width` controls the z-height of the gaps.
 
+`min_slice_thickness` sets a minimum slice thickness. If above zero, and the MRI slices are smaller, the jig slice size and number of slices will be adjusted to meet the minimum.
+
 `surface_label` controls the index for surface generation from the NIfTI; default is 1.
 
 `mold_smoothing` controls the number of smoothing iterations to run on the organ mold.

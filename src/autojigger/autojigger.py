@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import math
 import os
 import time
 from typing import Any
@@ -74,6 +75,9 @@ def new_smoother(connect_port, iterations: int = 10000):
     # compared to other smoothing filters but reduces size; 
     # mold is later upscaled to revert to actual size,
     # then further scaled for jig based on profile
+
+    #TODO want to experiment with other smoothing methods
+    # as well as subdivision surface to make rounder mold
     smoother = create_vtk_obj(vtk.vtkSmoothPolyDataFilter, connect_port)
     smoother.SetNumberOfIterations(iterations)
     smoother.Update()
@@ -138,7 +142,7 @@ def get_origin_translation(bounds: tuple) -> tuple:
     return translation
 
 
-def get_dims_in_voxels(nifti: nib.nifti1.Nifti1Image, label: int):
+def get_organ_bounds_voxels(nifti: nib.nifti1.Nifti1Image, label: int) -> tuple:
     """Finds length, width, and height in voxels of the bounding box of the organ.
 
     Helper function for get_organ_bounds; also used to find the number of MRI slices.
@@ -158,7 +162,7 @@ def get_dims_in_voxels(nifti: nib.nifti1.Nifti1Image, label: int):
     return dims
 
 
-def get_organ_bounds(nifti: nib.nifti1.Nifti1Image, label: int = 1) -> tuple:
+def get_organ_bounds_mm(nifti: nib.nifti1.Nifti1Image, label: int = 1) -> tuple:
     """Finds length, width, and height in mm of bounding box from the NIfTI.
 
     Args:
@@ -168,7 +172,7 @@ def get_organ_bounds(nifti: nib.nifti1.Nifti1Image, label: int = 1) -> tuple:
     Returns:
         Tuple of (length, width, height) in mm of the bounding box of the organ.
     """
-    dims_voxel = get_dims_in_voxels(nifti, label)
+    dims_voxel = get_organ_bounds_voxels(nifti, label)
     # convert to mm
     nifti_pixdim = nifti.header["pixdim"]
     nifti_bounds = [
@@ -218,7 +222,7 @@ def prep_mold(nifti_path: str, profile: dict) -> vtk.vtkPolyData:
     decimate = new_decimator(smoother.GetOutputPort(), profile["mold_decimation"])
     mold_bounds = decimate.GetOutput().GetBounds()
     nifti = nib.load(nifti_path)
-    organ_bounds = get_organ_bounds(nifti)
+    organ_bounds = get_organ_bounds_mm(nifti)
     restoring_scale = get_restoring_scale(mold_bounds, organ_bounds)
     final_scale = tuple(profile["scale"] * np.array(restoring_scale))
     scaler = new_scaler(decimate.GetOutputPort(), final_scale)
@@ -242,9 +246,9 @@ def get_slice_thickness(nifti_path: str) -> float:
     """
     nifti = nib.load(nifti_path)
     slice_thickness = np.round(nifti.header["pixdim"][3], 3)
-    #if organ == "brain" and slice_thickness < 5:
-    # TODO way to check if slices actually there (if not, slice size is 1.0 but not necessarily mean no slices)
-        #raise ValueError("NIfTI slice thickness too small")
+    if slice_thickness <= 0: 
+        # But, if no slices for some reason, slice thickness is 1 
+        raise ValueError("Invalid slice thickness")
     return slice_thickness
 
 
@@ -329,8 +333,8 @@ def prep_comp_mold(
     The composite mold is stepped forward [steps] times, and moves out of the jig
     in the positive y direction based on the length of the jig.
     A composite mold is used rather than iteratively cutting the mold out of the jig
-    because the composite mold can be smoothed, making the inside of the jig less jagged
-    from stepped cuts. This smoothing does not significantly affect 3D print time.
+    because the composite mold can be smoothed, whereas stepped cuts make the inside
+    of the jig jagged. This smoothing does not significantly benefit 3D print time.
     A high number of smoothing iterations (>70 or so ) can cause manifold issues.
 
     Args:
@@ -373,9 +377,8 @@ def assemble_jig(comp_mold: pv.PolyData, jig_bounds: tuple) -> pv.PolyData:
 
 
 @log_time_taken
-def slice_jig(
-    jig: pv.PolyData, slice_thickness: float, slicer_bounds: tuple, num_slices: int
-) -> pv.PolyData:
+def slice_jig(jig: pv.PolyData, slice_thickness: float, slicer_bounds: tuple, 
+              num_slices: int, z_wall: int) -> pv.PolyData:
     """Slices through a jig mesh to create knife holes.
 
     Slices start at the z coordinate of the first MRI slice,
@@ -390,9 +393,13 @@ def slice_jig(
         slice_thickness: z-height of MRI slices. 
         slicer_bounds: Bounding box (xmin, xmax, ymin, ..., zmax) of the slicer.
         num_slices: Number of MRI slices.
+        z_wall: Size of margin on bottom and top of jig to not be cut.
     """
     slicer = pv.Cube(bounds=slicer_bounds)
     for _i in range(num_slices + 1):
+        if slicer.bounds[5] > jig.bounds[5] - z_wall:
+            logger.warning("Warning: Number of slices cut off by z_wall margin")
+            break
         jig = jig.manifold.difference(slicer)
         slicer.translate([0, 0, slice_thickness], inplace=True)
     return jig
@@ -475,22 +482,33 @@ def parse_args() -> argparse.Namespace:
 
 
 def main(args):
+    # Load in from files
     nifti_path = args.nifti_path
     nifti = nib.load(nifti_path)
     mold_path = check_stl_path(args.mold_path) if args.mold_path else None
     jig_path = check_stl_path(args.jig_path)
-
     profile = load_profile(args.profile_path, args.profile)
 
+    # Create organ mold with VTK
     mold_poly = prep_mold(nifti_path, profile)
     mold = get_clean_mesh(mold_poly)
     if mold_path:
         mold.save(mold_path)
 
+    # Calculate jig and slicer sizes
+    # number of voxels on Z axis in the organ is the number of slices
+    num_slices = get_organ_bounds_voxels(nifti, profile["surface_label"])[2]
     slice_thickness = get_slice_thickness(nifti_path)
+    if profile["min_slice_thickness"] > 0:
+        # if slice thickness is too small, find smallest multiplier to meet the minimum.
+        # Number of slices is then divided by that multiplier..
+        multiplier = math.ceil(profile["min_slice_thickness"] / slice_thickness)
+        slice_thickness *= multiplier
+        num_slices = num_slices // multiplier
     jig_bounds = get_jig_bounds(profile, mold.bounds, slice_thickness)
     slicer_bounds = get_slicer_bounds(profile, jig_bounds, mold.bounds)
 
+    # Create composite extended mold, cut it out of jig
     comp_mold = prep_comp_mold(
         mold,
         jig_bounds,
@@ -499,9 +517,10 @@ def main(args):
         profile["jig_smoothing"],
     )
     jig = assemble_jig(comp_mold, jig_bounds)
-    # number of voxels on Z axis in the organ is the number of slices
-    num_slices = get_dims_in_voxels(nifti, profile["surface_label"])[2]
-    sliced_jig = slice_jig(jig, slice_thickness, slicer_bounds, num_slices)
+
+    # Slice jig to create knife holes, export sliced jig
+    sliced_jig = slice_jig(
+            jig, slice_thickness, slicer_bounds, num_slices, profile["z_wall"])
     sliced_jig.save(jig_path)
 
 
